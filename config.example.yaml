@@ -1,0 +1,92 @@
+# Copy this file to config.yaml, then edit the local paths.
+# Secrets are not stored here. Enter them in the website Settings page:
+#   gateway API key, logging API secret, SMTP password, website password.
+
+server:
+  host: 0.0.0.0
+  port: 8000
+  api_key: ""
+  gateway_secret_path: data/gateway.secret
+  request_timeout_sec: 600
+
+models:
+  id: qwen3.5-35b-a3b
+  aliases:
+    - qwen
+    - qwen3
+    - qwen3.5-35b-a3b
+    - openclaw
+
+backend:
+  type: python
+  model_path: models/model.gguf
+  dtype: bfloat16
+  context_size: 8192
+  startup_timeout_sec: 300
+  # Used when type is openai:
+  # base_url: http://127.0.0.1:8080/v1
+  # api_key: ""
+
+generation:
+  temperature: 0.2
+  max_tokens: 2000
+  extra_body:
+    chat_template_kwargs:
+      enable_thinking: false
+
+logs:
+  proxy: logs/proxy.log
+  backend: logs/backend.log
+  max_files: 5
+  max_bytes: 10485760
+
+glasses:
+  enabled: true
+  path: /glasses-agent
+  reply_chars: 350
+  max_tool_rounds: 3
+  command_timeout_sec: 12
+  reply_budget_sec: 22
+  workflow_dir: workflows
+  comfy_url: http://127.0.0.1:8188
+  unrestricted: true
+  log_url: http://127.0.0.1:8010
+  log_api_secret_path: data/log_api.secret
+
+logging_server:
+  host: 0.0.0.0
+  port: 8010
+  api_key: ""
+  db_path: data/glasses_memory.db
+  smtp_secret_path: data/smtp.secret
+  api_secret_path: data/log_api.secret
+  gateway_secret_path: data/gateway.secret
+  smtp_import_path: ""
+  retention_days: 0
+  max_size_mb: 0
+  username: admin
+  session_ttl_sec: 43200
+  reset_ttl_sec: 900
+  reset_code_length: 5
+  reset_max_attempts: 5
+  login_limit: 8
+  login_window_sec: 900
+  forgot_limit: 3
+  forgot_window_sec: 3600
+  reset_limit: 8
+  reset_window_sec: 900
+  max_body_bytes: 262144
+  max_text: 20000
+  context_hours: 0
+  context_recent: 8
+  context_chars: 12000
+  smtp:
+    host: ""
+    port: 465
+    username: ""
+    from_addr: ""
+    use_ssl: true
+
+service:
+  name: llm-gateway
+  restart_sec: 5
