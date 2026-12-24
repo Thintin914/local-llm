@@ -12,20 +12,19 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+from tool_registry import call_tool, default_schemas, load_tools, merge_saved_tools
 
-SYSTEM_PROMPT = """You are the Even G2 agent on this AI server.
-You can use the real terminal, search files, fetch internet pages, start ComfyUI workflows, and read the logging server.
-When the user asks you to do work, use tools and do the work. Do not ask a follow-up question when the logging server already has the server, login, or command you need.
-Server 1, Server 2, and Server 3 are the saved SSH servers, in that order. To log in or run a command on them, call ssh_servers. Do not use a raw ssh command, do not ask for the password, and do not repeat the password.
-Do not say you cannot access the terminal, the server, the internet, or past logs.
-If the user asks about a URL, current events, or anything on the internet, you must call fetch_url or search_web. Never invent page contents.
-The glasses send only the current sentence. Earlier chat is stored on the logging server and is provided as Past conversations.
-If the user asks what they said before, what happened earlier, or to recall a previous turn, answer from those Past conversations.
-If past logs or knowledge-base notes are provided, use them as context. Do not invent a different history.
-If the provided past conversations are not enough, call search_memory.
+
+SYSTEM_PROMPT = """You are an assistant that uses tools to access information and do work.
+Use the provided tools for files, the terminal, saved servers, the internet, workflows, past conversations, and the knowledge base.
+Learn site facts from the knowledge base and past conversations. Do not invent facts, paths, servers, or results.
+When the user asks you to do work, use tools and do the work. Do not ask for information that is already in the knowledge base or past conversations.
+A short follow-up refers to the previous request in the past conversations.
+If you need current information, call a tool. Do not invent tool results or page contents.
+Do not repeat secrets.
+The current message is only the latest user sentence. Earlier chat is provided as past conversations.
 Keep the final spoken reply short, plain text, and under 350 characters.
 If a job will take more than a few seconds, start it in the background and tell the user to ask for status.
 """
@@ -58,6 +57,7 @@ class GlassesAgent:
             glasses.get("workflow_dir") or (Path(getattr(config, "root", Path("."))) / "workflows")
         )
         self.comfy_url = str(glasses.get("comfy_url", "http://127.0.0.1:8188")).rstrip("/")
+        self.comfy_output_dir = self._resolve_comfy_output_dir(glasses.get("comfy_output_dir"))
         self.unrestricted = bool(glasses.get("unrestricted", True))
         self.allowed_roots = [
             Path(item).resolve()
@@ -66,6 +66,11 @@ class GlassesAgent:
         self.default_cwd = str(Path(glasses.get("cwd") or Path.home()))
         self.log_url = str(glasses.get("log_url") or "http://127.0.0.1:8010").rstrip("/")
         self.log_api_key = self._load_log_api_key()
+        self.system_prompt = SYSTEM_PROMPT
+        self.tools = default_schemas()
+        self.temperature = 0.1
+        self.max_tokens = 512
+        self._apply_model_settings()
         self.session = []
         self.jobs = {}
         self.lock = threading.Lock()
@@ -73,25 +78,26 @@ class GlassesAgent:
         self.last_request = {"text": "", "reply": "", "at": 0.0}
         self.pending = None
 
-    def handle(self, messages):
+    def handle(self, messages, channel="glasses"):
         user_text = ""
         for item in reversed(messages):
             if item.get("role") == "user":
                 user_text = str(item.get("content") or "").strip()
                 break
         if not user_text:
-            return self._reply("I did not hear a request.")
+            return self._reply("I did not hear a request.", channel)
 
         pending = None
         with self.lock:
             now = time.time()
             if (
-                user_text == self.last_request["text"]
+                channel != "website"
+                and user_text == self.last_request["text"]
                 and now - self.last_request["at"] < 4
                 and self.last_request["reply"]
             ):
                 return self.last_request["reply"]
-            if self.pending and self.pending["text"] == user_text:
+            if channel != "website" and self.pending and self.pending["text"] == user_text:
                 pending = self.pending
         if pending is not None:
             pending["event"].wait(self.reply_budget + 4)
@@ -101,7 +107,8 @@ class GlassesAgent:
             with self.lock:
                 now = time.time()
                 if (
-                    user_text == self.last_request["text"]
+                    channel != "website"
+                    and user_text == self.last_request["text"]
                     and now - self.last_request["at"] < 4
                     and self.last_request["reply"]
                 ):
@@ -109,7 +116,7 @@ class GlassesAgent:
                 pending = {"text": user_text, "reply": "", "event": threading.Event()}
                 self.pending = pending
             try:
-                reply = self._run(user_text)
+                reply = self._run(user_text, channel)
                 pending["reply"] = reply
                 with self.lock:
                     self.last_request = {
@@ -124,24 +131,35 @@ class GlassesAgent:
                     if self.pending is pending:
                         self.pending = None
 
-    def _run(self, user_text):
+    def _run(self, user_text, channel="glasses"):
         started = time.time()
         final = ""
         tool_notes = []
+        self._apply_model_settings()
+        website = channel == "website"
+        reply_budget = max(self.reply_budget, 180.0) if website else self.reply_budget
         memory = self._recall_memory(user_text)
         if not memory:
             memory = self._recall_memory("")
-        messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+        prompt = self.system_prompt
+        if website:
+            prompt = (
+                prompt
+                + "\nYou are chatting on the website, not the glasses. "
+                "Read the past logs and knowledge base. "
+                "Give a complete answer in plain text. "
+                "Do not shorten the reply for speech."
+            )
+        messages = [{"role": "system", "content": prompt}]
         if memory:
             self.logger.write("glasses memory -> %s" % memory[:200])
             messages.append(
                 {
                     "role": "user",
                     "content": (
-                        "Logging server past chat and knowledge base:\n%s\n"
-                        "These Past conversations are the earlier chat. "
-                        "If the user asks what they said before, answer from them. "
-                        "Do not invent a different history."
+                        "Past conversations and knowledge base:\n%s\n"
+                        "Use these as context. Learn the facts from them. "
+                        "If you need more information, call a tool."
                     )
                     % memory,
                 }
@@ -151,23 +169,12 @@ class GlassesAgent:
             history = list(self.session)
             history.append({"role": "user", "content": user_text})
             messages.extend(history)
-        prefetch = self._prefetch_internet(user_text)
-        if prefetch:
-            self.logger.write("glasses tool prefetch -> %s" % prefetch[:200])
-            tool_notes.append(prefetch)
-            messages.append(
-                {
-                    "role": "user",
-                    "content": "Internet lookup result:\n%s\nUse this result. Do not invent different page contents."
-                    % prefetch,
-                }
-            )
         try:
             for _ in range(self.max_tool_rounds):
-                if time.time() - started > self.reply_budget - 4:
+                if time.time() - started > reply_budget - 4:
                     final = self._tool_summary(tool_notes) or "Still working. Ask me for status."
                     break
-                message = self._complete(messages, tools=True)
+                message = self._complete(messages, tools=True, channel=channel)
                 tool_calls = message.get("tool_calls") or []
                 content = (message.get("content") or "").strip()
                 if not tool_calls:
@@ -203,7 +210,7 @@ class GlassesAgent:
                             "content": result,
                         }
                     )
-                remaining = self.reply_budget - (time.time() - started)
+                remaining = reply_budget - (time.time() - started)
                 if remaining < 8:
                     final = self._tool_summary(tool_notes)
                     break
@@ -213,21 +220,21 @@ class GlassesAgent:
             final = "The agent hit an error: %s" % exc
 
         final = self._redact(final)
-        spoken = self._clip(final)
+        spoken = final if website else self._clip(final)
         history = list(self.session)
         history.append({"role": "user", "content": user_text})
         self.session = history + [{"role": "assistant", "content": spoken}]
         self.session = self.session[-12:]
-        self._store_conversation(user_text, final, tool_notes)
+        self._store_conversation(user_text, final, tool_notes, source="website" if website else "glasses")
         return spoken
 
-    def _complete(self, messages, tools):
+    def _complete(self, messages, tools, channel="glasses"):
         parameters = {
-            "temperature": 0.1,
-            "max_tokens": 512,
+            "temperature": self.temperature,
+            "max_tokens": max(self.max_tokens, 2048) if channel == "website" else self.max_tokens,
         }
         if tools:
-            parameters["tools"] = TOOLS
+            parameters["tools"] = self._enabled_tools()
         upstream = self.backend.complete(messages, parameters, False)
         try:
             payload = json.loads(upstream.read().decode())
@@ -241,140 +248,15 @@ class GlassesAgent:
         return " ".join(notes)
 
     def _call_tool(self, name, arguments):
-        tools = {
-            "server_status": self.server_status,
-            "list_dir": self.list_dir,
-            "read_file": self.read_file,
-            "search_files": self.search_files,
-            "run_terminal": self.run_terminal,
-            "ssh_servers": self.ssh_servers,
-            "fetch_url": self.fetch_url,
-            "search_web": self.search_web,
-            "search_memory": self.search_memory,
-            "add_knowledge": self.add_knowledge,
-            "list_workflows": self.list_workflows,
-            "start_workflow": self.start_workflow,
-            "job_status": self.job_status,
-        }
-        func = tools.get(name)
-        if func is None:
+        known = {item["name"] for item in load_tools()}
+        if name not in known:
             return "Unknown tool: %s" % name
+        if name not in self._enabled_tool_names():
+            return "Tool is disabled: %s" % name
         try:
-            return func(arguments)
+            return call_tool(self, name, arguments)
         except Exception as exc:
             return "Tool error: %s" % exc
-
-    def server_status(self, _arguments):
-        lines = [
-            self._cmd(["bash", "-lc", "uptime; free -h | sed -n '1,2p'; df -h . | tail -1"])
-        ]
-        lines.append("llm: " + self._http_get("http://127.0.0.1:%s/health" % self.config.listen_port))
-        try:
-            lines.append("comfy: " + self._http_get(self.comfy_url + "/queue"))
-        except Exception as exc:
-            lines.append("comfy: unavailable (%s)" % exc)
-        return "\n".join(lines)
-
-    def list_dir(self, arguments):
-        path = self._safe_path(arguments.get("path") or self.default_cwd)
-        entries = sorted(path.iterdir(), key=lambda item: item.name.lower())
-        lines = []
-        for item in entries[:80]:
-            kind = "dir" if item.is_dir() else "file"
-            lines.append("%s %s" % (kind, item.name))
-        if len(entries) > 80:
-            lines.append("... %s more" % (len(entries) - 80))
-        return "\n".join(lines) or "(empty)"
-
-    def read_file(self, arguments):
-        path = self._safe_path(arguments.get("path") or "")
-        if not path.is_file():
-            return "Not a file: %s" % path
-        return path.read_text(errors="replace")[:4000]
-
-    def search_files(self, arguments):
-        query = str(arguments.get("query") or "").strip()
-        if not query:
-            return "query is required"
-        root = self._safe_path(arguments.get("path") or self.default_cwd)
-        command = [
-            "rg",
-            "-n",
-            "--hidden",
-            "--glob",
-            "!.git",
-            "--glob",
-            "!**/venv/**",
-            "--glob",
-            "!**/node_modules/**",
-            "--glob",
-            "!**/*.gguf",
-            "--glob",
-            "!**/*.safetensors",
-            "-m",
-            "20",
-            query,
-            str(root),
-        ]
-        try:
-            return self._cmd(command, timeout=12)
-        except FileNotFoundError:
-            return self._cmd(["grep", "-RIn", query, str(root)], timeout=12)
-
-    def run_terminal(self, arguments):
-        command = str(arguments.get("command") or "").strip()
-        if not command:
-            return "command is required"
-        if BLOCKED_COMMAND.search(command):
-            return "That command is blocked."
-        ssh_result = self._ssh_from_terminal(command)
-        if ssh_result is not None:
-            return ssh_result
-        background = arguments.get("background")
-        if isinstance(background, str):
-            background = background.strip().lower() in ("1", "true", "yes")
-        cwd = str(self._safe_path(arguments.get("cwd") or self.default_cwd))
-        if background or self._looks_long(command):
-            return self._start_job("terminal", command, cwd)
-        return self._cmd(["bash", "-lc", command], timeout=self.command_timeout, cwd=cwd)
-
-    def fetch_url(self, arguments):
-        url = str(arguments.get("url") or "").strip()
-        if not url:
-            return "url is required"
-        if not re.match(r"^https?://", url, re.I):
-            return "Only http and https URLs are allowed."
-        req = Request(url, headers={"User-Agent": "glasses-agent/1.0"})
-        with urlopen(req, timeout=15) as response:
-            raw = response.read(20000)
-            content_type = response.headers.get("Content-Type", "")
-        text = raw.decode("utf-8", errors="replace")
-        if "html" in content_type.lower():
-            text = re.sub(r"(?is)<script.*?>.*?</script>", " ", text)
-            text = re.sub(r"(?is)<style.*?>.*?</style>", " ", text)
-            text = re.sub(r"(?s)<[^>]+>", " ", text)
-        text = re.sub(r"\s+", " ", text).strip()
-        return text[:4000] or "(empty response)"
-
-    def ssh_servers(self, arguments):
-        target = str(arguments.get("target") or arguments.get("server") or "all").strip()
-        command = str(arguments.get("command") or "hostname").strip() or "hostname"
-        if BLOCKED_COMMAND.search(command):
-            return "That command is blocked."
-        hosts = self._saved_ssh_hosts()
-        if not hosts:
-            return "No saved SSH servers were found in the knowledge base."
-        selected = self._select_ssh_hosts(hosts, target)
-        if not selected:
-            names = ", ".join(
-                "Server %s %s@%s" % (item["number"], item["user"], item["host"])
-                for item in hosts
-            )
-            return "Server not found. Saved servers: %s" % names
-        lines = []
-        for item in selected:
-            lines.append(self._ssh_exec(item, command))
-        return "\n".join(lines)
 
     def _saved_ssh_hosts(self):
         db_path = self._memory_db()
@@ -408,6 +290,105 @@ class GlassesAgent:
                     }
                 )
         return hosts
+
+    def _apply_model_settings(self):
+        settings = self._load_model_settings()
+        self.system_prompt = settings["system_prompt"]
+        self.tools = settings["tools"]
+        self.reply_chars = settings["reply_chars"]
+        self.max_tool_rounds = settings["max_tool_rounds"]
+        self.command_timeout = settings["command_timeout_sec"]
+        self.reply_budget = float(settings["reply_budget_sec"])
+        self.temperature = settings["temperature"]
+        self.max_tokens = settings["max_tokens"]
+
+    def _load_model_settings(self):
+        defaults = {
+            "system_prompt": SYSTEM_PROMPT,
+            "tools": default_schemas(),
+            "reply_chars": self.reply_chars,
+            "max_tool_rounds": self.max_tool_rounds,
+            "command_timeout_sec": self.command_timeout,
+            "reply_budget_sec": int(self.reply_budget),
+            "temperature": 0.1,
+            "max_tokens": 512,
+        }
+        db_path = self._memory_db()
+        if not db_path.is_file():
+            return defaults
+        import sqlite3
+
+        conn = sqlite3.connect(db_path)
+        try:
+            rows = {
+                key: value
+                for key, value in conn.execute("SELECT key, value FROM settings").fetchall()
+            }
+        except sqlite3.Error:
+            return defaults
+        finally:
+            conn.close()
+        prompt = str(rows.get("model_system_prompt") or "").strip()
+        tools = defaults["tools"]
+        raw_tools = rows.get("model_tools")
+        if raw_tools:
+            try:
+                parsed = json.loads(raw_tools)
+                if isinstance(parsed, list) and parsed:
+                    tools = merge_saved_tools(parsed)
+            except json.JSONDecodeError:
+                tools = defaults["tools"]
+        def as_number(key, fallback, cast=int):
+            try:
+                return cast(rows.get(key, fallback))
+            except (TypeError, ValueError):
+                return fallback
+        return {
+            "system_prompt": prompt or defaults["system_prompt"],
+            "tools": tools,
+            "reply_chars": as_number("model_reply_chars", defaults["reply_chars"]),
+            "max_tool_rounds": as_number("model_max_tool_rounds", defaults["max_tool_rounds"]),
+            "command_timeout_sec": as_number("model_command_timeout_sec", defaults["command_timeout_sec"]),
+            "reply_budget_sec": as_number("model_reply_budget_sec", defaults["reply_budget_sec"]),
+            "temperature": as_number("model_temperature", defaults["temperature"], float),
+            "max_tokens": as_number("model_max_tokens", defaults["max_tokens"]),
+        }
+
+    def _enabled_tools(self):
+        enabled = []
+        for item in self.tools or default_schemas():
+            if item.get("enabled", True) is False:
+                continue
+            function = item.get("function") or {}
+            enabled.append(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": function.get("name"),
+                        "description": function.get("description") or "",
+                        "parameters": function.get("parameters") or {"type": "object", "properties": {}},
+                    },
+                }
+            )
+        return enabled or [
+            {
+                "type": "function",
+                "function": {
+                    "name": item["function"]["name"],
+                    "description": item["function"]["description"],
+                    "parameters": item["function"]["parameters"],
+                },
+            }
+            for item in default_schemas()
+        ]
+
+    def _enabled_tool_names(self):
+        names = {
+            (item.get("function") or {}).get("name")
+            for item in (self.tools or [])
+            if item.get("enabled", True) is not False
+        }
+        return names or {item["function"]["name"] for item in default_schemas()}
 
     def _memory_db(self):
         raw = "data/glasses_memory.db"
@@ -461,7 +442,7 @@ class GlassesAgent:
         if quoted:
             remote = quoted[-1]
         if not selected:
-            return "Use ssh_servers for the saved servers. Raw ssh cannot type the password in this terminal."
+            return "Use ssh_servers for servers saved in the knowledge base. Raw ssh cannot type the password in this terminal."
         lines = [self._ssh_exec(item, remote) for item in selected]
         return "\n".join(lines)
 
@@ -518,21 +499,6 @@ class GlassesAgent:
                 cleaned = cleaned.replace(secret, "[saved password]")
         return cleaned
 
-    def search_memory(self, arguments):
-        query = str(arguments.get("query") or "").strip()
-        return self._recall_memory(query) or self._recall_memory("") or "No matching logs or knowledge."
-
-    def add_knowledge(self, arguments):
-        payload = {
-            "topic": str(arguments.get("topic") or "general").strip() or "general",
-            "title": str(arguments.get("title") or "").strip(),
-            "content": str(arguments.get("content") or "").strip(),
-            "tags": str(arguments.get("tags") or "").strip(),
-        }
-        if not payload["title"] or not payload["content"]:
-            return "title and content are required"
-        return json.dumps(self._log_request("POST", "/api/knowledge", payload), ensure_ascii=False)
-
     def _recall_memory(self, query):
         try:
             payload = self._log_request("GET", "/api/context?q=%s" % self._quote(query))
@@ -541,13 +507,13 @@ class GlassesAgent:
             return ""
         return str((payload or {}).get("text") or "").strip()
 
-    def _store_conversation(self, user_text, assistant_text, tool_notes):
+    def _store_conversation(self, user_text, assistant_text, tool_notes, source="glasses"):
         try:
             self._log_request(
                 "POST",
                 "/api/conversations",
                 {
-                    "source": "glasses",
+                    "source": source,
                     "user_text": user_text,
                     "assistant_text": assistant_text,
                     "tools": tool_notes,
@@ -588,108 +554,6 @@ class GlassesAgent:
 
         return quote(value or "")
 
-    def search_web(self, arguments):
-        query = str(arguments.get("query") or "").strip()
-        if not query:
-            return "query is required"
-        from urllib.parse import quote_plus
-
-        url = "https://lite.duckduckgo.com/lite/?q=%s" % quote_plus(query)
-        req = Request(url, headers={"User-Agent": "glasses-agent/1.0"})
-        with urlopen(req, timeout=15) as response:
-            html = response.read(40000).decode("utf-8", errors="replace")
-        links = re.findall(
-            r"class='result-link'>(.*?)</a>",
-            html,
-            flags=re.I | re.S,
-        )
-        snippets = re.findall(
-            r"class='result-snippet'>(.*?)</td>",
-            html,
-            flags=re.I | re.S,
-        )
-        lines = []
-        for index, title in enumerate(links[:5]):
-            title = re.sub(r"<[^>]+>", "", title)
-            snippet = ""
-            if index < len(snippets):
-                snippet = re.sub(r"<[^>]+>", "", snippets[index])
-            lines.append("%s. %s %s" % (index + 1, title.strip(), snippet.strip()))
-        return "\n".join(lines) or self.fetch_url({"url": url})
-
-    def _prefetch_internet(self, user_text):
-        urls = re.findall(r"https?://[^\s]+", user_text)
-        notes = []
-        for url in urls[:2]:
-            url = url.rstrip(".,);]")
-            try:
-                notes.append("fetch_url %s: %s" % (url, self.fetch_url({"url": url})))
-            except Exception as exc:
-                notes.append("fetch_url %s failed: %s" % (url, exc))
-        lowered = user_text.lower()
-        wants_search = any(
-            token in lowered
-            for token in ("search the internet", "search the web", "look up", "google ", "on the internet")
-        )
-        if wants_search and not urls:
-            try:
-                notes.append("search_web: %s" % self.search_web({"query": user_text}))
-            except Exception as exc:
-                notes.append("search_web failed: %s" % exc)
-        return "\n".join(notes)
-
-    def list_workflows(self, _arguments):
-        if not self.workflow_dir.is_dir():
-            return "Workflow folder not found."
-        names = sorted(path.stem for path in self.workflow_dir.glob("*.json"))
-        return "\n".join(names) or "No workflows found."
-
-    def start_workflow(self, arguments):
-        name = str(arguments.get("name") or "").strip()
-        prompt = str(arguments.get("prompt") or "").strip()
-        path = self._find_workflow(name)
-        if path is None:
-            return "Workflow not found. Available:\n" + self.list_workflows({})
-        workflow = json.loads(path.read_text())
-        try:
-            api_prompt = ui_to_api(workflow)
-        except ValueError as exc:
-            return str(exc)
-        if prompt:
-            apply_prompt(api_prompt, prompt)
-        body = json.dumps({"prompt": api_prompt, "client_id": "even-g2"}).encode()
-        req = Request(
-            self.comfy_url + "/prompt",
-            data=body,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        try:
-            with urlopen(req, timeout=20) as response:
-                result = json.loads(response.read().decode())
-        except HTTPError as exc:
-            return "ComfyUI rejected the workflow: %s" % exc.read().decode(errors="replace")[:500]
-        prompt_id = result.get("prompt_id") or ""
-        job_id = self._record_job("workflow", path.stem, prompt_id=prompt_id)
-        thread = threading.Thread(
-            target=self._watch_workflow, args=(job_id, prompt_id), daemon=True
-        )
-        thread.start()
-        return "Started workflow %s as job %s." % (path.stem, job_id)
-
-    def job_status(self, arguments):
-        job_id = str(arguments.get("job_id") or "").strip()
-        with self.lock:
-            if job_id:
-                job = self.jobs.get(job_id)
-                if not job:
-                    return "Unknown job %s" % job_id
-                return json.dumps(job, ensure_ascii=False)
-            if not self.jobs:
-                return "No jobs yet."
-            latest = list(self.jobs.values())[-5:]
-        return json.dumps(latest, ensure_ascii=False)
-
     def _start_job(self, kind, command, cwd):
         job_id = self._record_job(kind, command)
         thread = threading.Thread(
@@ -709,7 +573,7 @@ class GlassesAgent:
         deadline = time.time() + 1800
         while time.time() < deadline:
             try:
-                history = json.loads(self._http_get(self.comfy_url + "/history/" + prompt_id, limit=None))
+                history = json.loads(self._http_get(self._comfy_base_url() + "/history/" + prompt_id, limit=None))
             except Exception as exc:
                 self._update_job(job_id, status="error", output=str(exc))
                 return
@@ -755,14 +619,129 @@ class GlassesAgent:
         if not name:
             return None
         wanted = name.lower().replace("_", " ").replace("-", " ")
-        for path in self.workflow_dir.glob("*.json"):
+        for path in self._workflow_folder().glob("*.json"):
             stem = path.stem.lower().replace("_", " ").replace("-", " ")
             if wanted == stem or wanted in stem or stem in wanted:
                 return path
         return None
 
+    def _knowledge_texts(self):
+        db_path = self._memory_db()
+        if not db_path.is_file():
+            return []
+        import sqlite3
+
+        conn = sqlite3.connect(db_path)
+        try:
+            rows = conn.execute("SELECT content FROM knowledge ORDER BY id").fetchall()
+        finally:
+            conn.close()
+        return [str(content or "") for (content,) in rows]
+
+    def _knowledge_value(self, labels):
+        wanted = tuple(label.lower() for label in labels)
+        for content in self._knowledge_texts():
+            for line in content.splitlines():
+                stripped = line.strip()
+                lowered = stripped.lower()
+                for label in wanted:
+                    prefix = label + ":"
+                    if lowered.startswith(prefix):
+                        value = stripped.split(":", 1)[1].strip()
+                        if value:
+                            return value
+        return ""
+
+    def _comfy_output_folder(self):
+        saved = self._knowledge_value(
+            ("comfyui output folder", "comfyui output", "output folder")
+        )
+        if saved:
+            return Path(saved).expanduser()
+        if self.comfy_output_dir:
+            return Path(self.comfy_output_dir)
+        return None
+
+    def _comfy_base_url(self):
+        saved = self._knowledge_value(("comfyui url", "comfy url", "media url"))
+        return (saved or self.comfy_url).rstrip("/")
+
+    def _workflow_folder(self):
+        saved = self._knowledge_value(
+            ("comfyui workflow folder", "workflow folder")
+        )
+        if saved:
+            return Path(saved).expanduser()
+        return self.workflow_dir
+
+    def _resolve_comfy_output_dir(self, raw):
+        text = str(raw or "").strip()
+        if text:
+            path = Path(text).expanduser()
+            if not path.is_absolute():
+                path = Path(getattr(self.config, "root", Path("."))) / path
+            return path
+        current = self.workflow_dir.expanduser()
+        try:
+            current = current.resolve()
+        except OSError:
+            pass
+        for parent in [current, *current.parents]:
+            output = parent / "output"
+            if output.is_dir() and ((parent / "user").is_dir() or parent.name.lower() == "comfyui"):
+                return output
+        return current.parent / "output"
+
+    def _comfy_live_status(self):
+        lines = []
+        try:
+            queue = json.loads(self._http_get(self._comfy_base_url() + "/queue", limit=None) or "{}")
+            running = queue.get("queue_running") or []
+            pending = queue.get("queue_pending") or []
+            lines.append(
+                "ComfyUI queue: %s running, %s pending." % (len(running), len(pending))
+            )
+        except Exception as exc:
+            lines.append("ComfyUI queue unavailable: %s" % exc)
+        lines.append(self._latest_comfy_outputs())
+        return "\n".join(lines)
+
+    def _latest_comfy_outputs(self, limit=8):
+        folder = self._comfy_output_folder()
+        if folder is None:
+            return "ComfyUI output folder is not saved in the knowledge base."
+        folder = Path(folder)
+        if not folder.is_dir():
+            return "ComfyUI output folder not found: %s" % folder
+        files = []
+        for path in folder.rglob("*"):
+            if path.is_file() and path.suffix.lower() in {
+                ".png",
+                ".jpg",
+                ".jpeg",
+                ".webp",
+                ".gif",
+                ".mp4",
+                ".webm",
+                ".wav",
+                ".mp3",
+                ".flac",
+            }:
+                files.append(path)
+        files.sort(key=lambda item: item.stat().st_mtime, reverse=True)
+        if not files:
+            return "ComfyUI output folder %s has no generated media files." % folder
+        lines = ["Newest ComfyUI output files in %s:" % folder]
+        for path in files[:limit]:
+            stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(path.stat().st_mtime))
+            lines.append("- %s (%s, %s bytes)" % (path.name, stamp, path.stat().st_size))
+        return "\n".join(lines)
+
     def _safe_path(self, raw):
-        path = Path(str(raw)).expanduser().resolve()
+        path = Path(str(raw or "")).expanduser()
+        if not path.is_absolute():
+            path = Path(self.default_cwd) / path
+        path = path.resolve()
         if self.unrestricted:
             return path
         for root in self.allowed_roots:
@@ -804,7 +783,9 @@ class GlassesAgent:
             return text
         return text[: self.reply_chars - 3].rstrip() + "..."
 
-    def _reply(self, text):
+    def _reply(self, text, channel="glasses"):
+        if channel == "website":
+            return str(text or "").strip()
         return self._clip(text)
 
 
@@ -868,170 +849,3 @@ def apply_prompt(api_prompt, text):
             if key in inputs and isinstance(inputs.get(key), str):
                 inputs[key] = text
                 return
-
-
-TOOLS = [
-    {
-        "type": "function",
-        "function": {
-            "name": "server_status",
-            "description": "Show AI server health, memory, disk, LLM gateway, and ComfyUI queue.",
-            "parameters": {"type": "object", "properties": {}},
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "list_dir",
-            "description": "List files in a folder on the AI server.",
-            "parameters": {
-                "type": "object",
-                "properties": {"path": {"type": "string"}},
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "read_file",
-            "description": "Read a text file on the AI server.",
-            "parameters": {
-                "type": "object",
-                "properties": {"path": {"type": "string"}},
-                "required": ["path"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "search_files",
-            "description": "Search file contents on the AI server.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "query": {"type": "string"},
-                    "path": {"type": "string"},
-                },
-                "required": ["query"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "ssh_servers",
-            "description": "Log in to saved Server 1, Server 2, or Server 3 and run one remote command. Use target all for every saved server. The password is already saved; do not ask for it or include it.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "target": {"type": "string", "description": "1, 2, 3, all, or a saved host"},
-                    "command": {"type": "string", "description": "Remote command to run after login"},
-                },
-                "required": ["command"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "run_terminal",
-            "description": "Run a real terminal command on this AI server. For Server 1, 2, or 3, use ssh_servers instead.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "command": {"type": "string"},
-                    "cwd": {"type": "string"},
-                    "background": {"type": "boolean"},
-                },
-                "required": ["command"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "fetch_url",
-            "description": "Fetch a web page or HTTP URL from the internet and return the text.",
-            "parameters": {
-                "type": "object",
-                "properties": {"url": {"type": "string"}},
-                "required": ["url"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "search_web",
-            "description": "Search the internet and return result text.",
-            "parameters": {
-                "type": "object",
-                "properties": {"query": {"type": "string"}},
-                "required": ["query"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "search_memory",
-            "description": "Read past glasses conversations and the knowledge base from the logging server. Leave query empty to get the most recent conversations.",
-            "parameters": {
-                "type": "object",
-                "properties": {"query": {"type": "string"}},
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "add_knowledge",
-            "description": "Save a topic note to the knowledge base so later conversations can reuse it.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "topic": {"type": "string"},
-                    "title": {"type": "string"},
-                    "content": {"type": "string"},
-                    "tags": {"type": "string"},
-                },
-                "required": ["title", "content"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "list_workflows",
-            "description": "List ComfyUI workflows that can be started.",
-            "parameters": {"type": "object", "properties": {}},
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "start_workflow",
-            "description": "Start a ComfyUI workflow in the background. Optional prompt overrides the image or speech text.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "name": {"type": "string"},
-                    "prompt": {"type": "string"},
-                },
-                "required": ["name"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "job_status",
-            "description": "Check background terminal or workflow jobs.",
-            "parameters": {
-                "type": "object",
-                "properties": {"job_id": {"type": "string"}},
-            },
-        },
-    },
-]

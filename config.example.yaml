@@ -49,6 +49,7 @@ glasses:
   reply_budget_sec: 22
   workflow_dir: workflows
   comfy_url: http://127.0.0.1:8188
+  comfy_output_dir: ""
   unrestricted: true
   log_url: http://127.0.0.1:8010
   log_api_secret_path: data/log_api.secret
@@ -64,7 +65,7 @@ logging_server:
   smtp_import_path: ""
   retention_days: 0
   max_size_mb: 0
-  username: admin
+  username: root
   session_ttl_sec: 43200
   reset_ttl_sec: 900
   reset_code_length: 5

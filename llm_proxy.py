@@ -51,6 +51,10 @@ GLASSES_PATHS = {
     "/glasses-agent/chat/completions",
     "/glasses-agent/v1/chat/completions",
 }
+WEBSITE_CHAT_PATHS = {
+    "/website-chat",
+    "/website-chat/v1/chat/completions",
+}
 GLASSES_MODEL_PATHS = {
     "/glasses-agent/models",
     "/glasses-agent/v1/models",
@@ -65,7 +69,63 @@ def load_config(path):
         data = yaml.safe_load(handle) or {}
     if not isinstance(data, dict):
         raise SystemExit("config.yaml must contain a mapping")
-    return Config(path, data)
+    config = Config(path, data)
+    overlay_model_settings(config, data)
+    return config
+
+
+def overlay_model_settings(config, data):
+    logging_server = as_dict(data.get("logging_server"))
+    raw = str(logging_server.get("db_path") or "data/glasses_memory.db")
+    db_path = Path(raw).expanduser()
+    if not db_path.is_absolute():
+        db_path = config.root / db_path
+    if not db_path.is_file():
+        return
+    import sqlite3
+
+    try:
+        conn = sqlite3.connect(db_path)
+        rows = {
+            key: value
+            for key, value in conn.execute("SELECT key, value FROM settings").fetchall()
+        }
+        conn.close()
+    except sqlite3.Error:
+        return
+    if rows.get("model_id"):
+        config.model_id = str(rows["model_id"]).strip() or config.model_id
+    if rows.get("model_aliases"):
+        aliases = [part.strip() for part in str(rows["model_aliases"]).split(",") if part.strip()]
+        if config.model_id not in aliases:
+            aliases.insert(0, config.model_id)
+        if aliases:
+            config.aliases = tuple(dict.fromkeys(aliases))
+    if rows.get("model_path"):
+        config.model_path = str(rows["model_path"]).strip() or config.model_path
+    if rows.get("model_dtype"):
+        config.dtype = str(rows["model_dtype"]).strip() or config.dtype
+    if rows.get("model_context_size"):
+        try:
+            config.context_size = int(rows["model_context_size"])
+        except ValueError:
+            pass
+    if rows.get("model_gateway_temperature"):
+        try:
+            config.temperature = float(rows["model_gateway_temperature"])
+        except ValueError:
+            pass
+    if rows.get("model_gateway_max_tokens"):
+        try:
+            config.max_tokens = int(rows["model_gateway_max_tokens"])
+        except ValueError:
+            pass
+    if "model_enable_thinking" in rows:
+        extra = dict(config.extra_body or {})
+        kwargs = dict(extra.get("chat_template_kwargs") or {})
+        kwargs["enable_thinking"] = rows.get("model_enable_thinking") == "1"
+        extra["chat_template_kwargs"] = kwargs
+        config.extra_body = extra
 
 
 def as_dict(value):
@@ -531,7 +591,8 @@ def make_handler(config, backend, logger, agent=None):
         def do_POST(self):
             path = request_path(self.path)
             glasses_request = path in GLASSES_PATHS
-            if path not in CHAT_PATHS and not glasses_request:
+            website_request = path in WEBSITE_CHAT_PATHS
+            if path not in CHAT_PATHS and not glasses_request and not website_request:
                 self.send_json(404, {"code": "InvalidParameter", "message": "unknown path"})
                 return
             if not authorized(config, self.headers.get("Authorization")):
@@ -571,12 +632,12 @@ def make_handler(config, backend, logger, agent=None):
                 parameters = {k: v for k, v in parameters.items() if v is not None}
 
             model = config.resolve_model(body.get("model") or parameters.get("model"))
-            if glasses_request:
+            if glasses_request or website_request:
                 if agent is None or not agent.enabled:
                     self.send_json(503, {"code": "Unavailable", "message": "glasses agent is disabled"})
                     return
                 try:
-                    text = agent.handle(messages)
+                    text = agent.handle(messages, channel="website" if website_request else "glasses")
                 except Exception as exc:
                     self.send_json(502, {"code": "UpstreamError", "message": str(exc)})
                     return

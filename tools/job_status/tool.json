@@ -1,0 +1,13 @@
+{
+  "name": "job_status",
+  "description": "Check background jobs and saved media-service status, including newest generated files.",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "job_id": {
+        "type": "string"
+      }
+    }
+  },
+  "enabled": true
+}

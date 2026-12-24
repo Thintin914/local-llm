@@ -1,0 +1,16 @@
+{
+  "name": "fetch_url",
+  "description": "Fetch a web page or HTTP URL from the internet and return the text.",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "url": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "url"
+    ]
+  },
+  "enabled": true
+}

@@ -1,0 +1,22 @@
+{
+  "name": "run_terminal",
+  "description": "Run a terminal command on this machine. For a saved remote server, use ssh_servers.",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "command": {
+        "type": "string"
+      },
+      "cwd": {
+        "type": "string"
+      },
+      "background": {
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "command"
+    ]
+  },
+  "enabled": true
+}

@@ -1,0 +1,13 @@
+{
+  "name": "search_memory",
+  "description": "Read past glasses conversations and the knowledge base from the logging server. Leave query empty to get the most recent conversations.",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "query": {
+        "type": "string"
+      }
+    }
+  },
+  "enabled": true
+}

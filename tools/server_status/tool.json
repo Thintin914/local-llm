@@ -1,0 +1,9 @@
+{
+  "name": "server_status",
+  "description": "Show this machine health, memory, disk, and saved service status.",
+  "parameters": {
+    "type": "object",
+    "properties": {}
+  },
+  "enabled": true
+}

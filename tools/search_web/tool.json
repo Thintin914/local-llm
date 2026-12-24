@@ -1,0 +1,16 @@
+{
+  "name": "search_web",
+  "description": "Search the internet and return result text.",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "query": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "query"
+    ]
+  },
+  "enabled": true
+}

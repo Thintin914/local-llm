@@ -1,0 +1,9 @@
+{
+  "name": "list_workflows",
+  "description": "List workflows that can be started.",
+  "parameters": {
+    "type": "object",
+    "properties": {}
+  },
+  "enabled": true
+}

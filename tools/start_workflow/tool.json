@@ -1,0 +1,19 @@
+{
+  "name": "start_workflow",
+  "description": "Start a named workflow in the background. Optional prompt overrides the workflow text.",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "name": {
+        "type": "string"
+      },
+      "prompt": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "name"
+    ]
+  },
+  "enabled": true
+}

@@ -1,0 +1,26 @@
+{
+  "name": "add_knowledge",
+  "description": "Save a topic note to the knowledge base so later conversations can reuse it.",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "topic": {
+        "type": "string"
+      },
+      "title": {
+        "type": "string"
+      },
+      "content": {
+        "type": "string"
+      },
+      "tags": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "title",
+      "content"
+    ]
+  },
+  "enabled": true
+}

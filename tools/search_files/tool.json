@@ -1,0 +1,19 @@
+{
+  "name": "search_files",
+  "description": "Search file contents on the AI server.",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "query": {
+        "type": "string"
+      },
+      "path": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "query"
+    ]
+  },
+  "enabled": true
+}

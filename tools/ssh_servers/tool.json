@@ -1,0 +1,21 @@
+{
+  "name": "ssh_servers",
+  "description": "Log in to a server saved in the knowledge base and run one remote command. Target can be a saved name, number, host, or all. Do not ask for or repeat the saved password.",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "target": {
+        "type": "string",
+        "description": "Saved server name, number, host, or all"
+      },
+      "command": {
+        "type": "string",
+        "description": "Remote command to run after login"
+      }
+    },
+    "required": [
+      "command"
+    ]
+  },
+  "enabled": true
+}

@@ -1,0 +1,13 @@
+{
+  "name": "list_dir",
+  "description": "List files in a folder.",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "path": {
+        "type": "string"
+      }
+    }
+  },
+  "enabled": true
+}
